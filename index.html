@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>для тебя гелентваген</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}canvas{display:block;width:100%;height:100%;touch-action:none}</style>
+</head><body><canvas id="c"></canvas><script>
+// Что написано на лепестках и сверху. Параметр ?word= и ?title= в адресе заменяет их.
+const q = new URLSearchParams(location.search);
+const WORD = (q.get('word') || 'для тебя') + '•';
+const TITLE = q.get('title') || 'для тебя гелентваген:';
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); try { tg.setHeaderColor('#000000'); tg.setBackgroundColor('#000000'); } catch (e) {} }
+
+const LAYERS = [[3,.60,.30,1.38],[4,.80,.40,1.12],[5,1.02,.50,.82],[5,1.24,.62,.50],[6,1.45,.66,.18]];
+const NU = 70, NV = 50, CW = 6, CH = 9, W = 540, H = 600;
+const BW = W / 2, BH = H / 2;
+const zb = new Float32Array(BW * BH), vb = new Float32Array(BW * BH);
+const ease = x => { x = Math.min(Math.max(x, 0), 1); return x * x * (3 - 2 * x); };
+const light = [-.5, .65, .57].map(v => v / Math.hypot(.5, .65, .57));
+
+// лепестки: для каждой точки положение, нормаль, край и высота вдоль лепестка
+let geo, geoBloom = -1;
+function build(bloom) {
+  const out = [];
+  LAYERS.forEach(([k, len, wid, tilt], layer) => {
+    const b = ease(bloom * 1.35 - (4 - layer) * .08), a = 1.5 + (tilt - 1.5) * b;
+    for (let i = 0; i < k; i++) {
+      const phi = 2 * Math.PI * i / k + layer * .55, c = Math.cos(phi), s = Math.sin(phi);
+      const P = new Float32Array(NU * NV * 3);
+      for (let iu = 0; iu < NU; iu++) {
+        const u = .05 + .95 * iu / (NU - 1);
+        const r = len * (u * Math.cos(a) - .22 * u * u * u * b) + .05;
+        const sw = wid * Math.pow(Math.max(Math.sin(Math.PI * u * .8), 0), .7);
+        for (let iv = 0; iv < NV; iv++) {
+          const v = -1 + 2 * iv / (NV - 1), side = v * sw, o = (iu * NV + iv) * 3;
+          P[o] = r * c - side * s;
+          P[o+1] = len * u * Math.sin(a) + .18 * v * v * u + .12 * u * u * u * b - layer * .05;
+          P[o+2] = r * s + side * c;
+        }
+      }
+      for (let iu = 0; iu < NU; iu++) for (let iv = 0; iv < NV; iv++) {
+        const o = (iu * NV + iv) * 3;
+        const u0 = (Math.max(iu - 1, 0) * NV + iv) * 3, u1 = (Math.min(iu + 1, NU - 1) * NV + iv) * 3;
+        const v0 = (iu * NV + Math.max(iv - 1, 0)) * 3, v1 = (iu * NV + Math.min(iv + 1, NV - 1)) * 3;
+        const ax = P[u1]-P[u0], ay = P[u1+1]-P[u0+1], az = P[u1+2]-P[u0+2];
+        const bx = P[v1]-P[v0], by = P[v1+1]-P[v0+1], bz = P[v1+2]-P[v0+2];
+        let nx = ay*bz-az*by, ny = az*bx-ax*bz, nz = ax*by-ay*bx;
+        const l = Math.hypot(nx, ny, nz) + 1e-9;
+        const u = .05 + .95 * iu / (NU - 1), v = Math.abs(-1 + 2 * iv / (NV - 1));
+        const rim = Math.max(Math.min(Math.max((v - .9) / .1, 0), 1), Math.min(Math.max((u - .93) / .07, 0), 1));
+        out.push(P[o], P[o+1], P[o+2], nx/l, ny/l, nz/l, rim, u);
+      }
+    }
+  });
+  return new Float32Array(out);
+}
+
+// заранее рисуем буквы во всех оттенках
+const stops = [[0,60,0,32],[.2,125,3,65],[.5,240,30,130],[.75,255,140,195],[1,255,242,248]];
+const LEVELS = 20, letters = [...WORD], atlas = [];
+for (let l = 0; l < LEVELS; l++) {
+  const val = l / (LEVELS - 1);
+  let j = 1; while (val > stops[j][0]) j++;
+  const a = stops[j-1], b = stops[j], f = (val - a[0]) / (b[0] - a[0]);
+  const cv = document.createElement('canvas'); cv.width = letters.length * 16; cv.height = 22;
+  const g = cv.getContext('2d');
+  g.font = 'bold 18px monospace'; g.textBaseline = 'top';
+  g.fillStyle = `rgb(${[1,2,3].map(i => Math.round(a[i] + (b[i] - a[i]) * f))})`;
+  letters.forEach((ch, i) => g.fillText(ch, i * 16 + 1, 1));
+  atlas.push(cv);
+}
+
+const art = document.createElement('canvas'); art.width = W * 2; art.height = H * 2;
+const ag = art.getContext('2d');
+const COLS = W / CW, ROWS = Math.floor(H / CH);
+const cells = [];
+const noise = Array.from({length: 4000}, () => [Math.random(), Math.random(), Math.random()]);
+
+function flower(t) {
+  const bloom = ease((t - .3) / 5);
+  if (Math.abs(bloom - geoBloom) > .002 || (bloom === 1 && geoBloom !== 1)) { geo = build(bloom); geoBloom = bloom; }
+  const yaw = t * .42, cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(1.02), sp = Math.sin(1.02);
+  zb.fill(-1e9); vb.fill(0);
+  for (let i = 0; i < geo.length; i += 8) {
+    const x = geo[i] * cy + geo[i+2] * sy, z0 = -geo[i] * sy + geo[i+2] * cy;
+    const y = geo[i+1] * cp - z0 * sp, z = geo[i+1] * sp + z0 * cp;
+    const nx = geo[i+3] * cy + geo[i+5] * sy, nz0 = -geo[i+3] * sy + geo[i+5] * cy;
+    const ny = geo[i+4] * cp - nz0 * sp, nz = geo[i+4] * sp + nz0 * cp;
+    const s = 162 * (.85 + .15 * bloom) * 4.5 / (4.5 - z);
+    const px = (W / 2 + x * s) / 2 | 0, py = (H / 2 + 10 - (y - .15) * s) / 2 | 0;
+    const diff = Math.abs(nx * light[0] + ny * light[1] + nz * light[2]);
+    const u = geo[i+7];
+    const val = Math.min(.03 + .62 * u*u*u + .16 * diff * diff + .36 * geo[i+6], 1);
+    for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
+      const xx = px + dx, yy = py + dy;
+      if (xx < 0 || yy < 0 || xx >= BW || yy >= BH) continue;
+      const o = yy * BW + xx;
+      if (z > zb[o]) { zb[o] = z; vb[o] = Math.max(val, .02); }
+    }
+  }
+  cells.length = 0;
+  for (let gy = 0; gy < ROWS; gy++) for (let gx = 0; gx < COLS; gx++) {
+    let sum = 0, top = 0, n = 0, all = 0;
+    for (let y = gy * CH / 2 | 0; y < ((gy + 1) * CH / 2 | 0); y++)
+      for (let x = gx * CW / 2; x < (gx + 1) * CW / 2; x++) {
+        const v = vb[y * BW + x]; all++;
+        if (v > 0) { sum += v; n++; if (v > top) top = v; }
+      }
+    if (n <= all * .2) continue;
+    let v = .88 * sum / n + .12 * top;
+    v = Math.pow(Math.min(Math.max((v - .08) * 1.45, 0), 1), 1.45);
+    cells.push([gx, gy, v]);
+  }
+}
+
+const c = document.getElementById('c'), g = c.getContext('2d');
+let start = performance.now();
+c.addEventListener('pointerdown', () => { start = performance.now(); if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred('light'); });
+
+function frame(now) {
+  const t = (now - start) / 1000, dpr = Math.min(devicePixelRatio || 1, 2);
+  const w = innerWidth, h = innerHeight;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+  flower(Math.min(t, 12) + Math.max(t - 16, 0));
+  // с 12-й по 16-ю секунду цветок рассыпается, потом собирается заново
+  const k = t - 12;
+  if (t > 16) start = now - 6000;
+  ag.clearRect(0, 0, art.width, art.height);
+  cells.forEach(([gx, gy, v], i) => {
+    let x = gx * CW, y = gy * CH, alpha = 1;
+    if (k > 0) {
+      const [a, b, s] = noise[i % 4000];
+      x += (a - .5) * 200 * k + 14 * Math.sin(3 * k + s * 7);
+      y += (b - .6) * 150 * k + 45 * k * k;
+      alpha = Math.max(0, 1 - ease(k / 2.6) * (.7 + s));
+    }
+    if (alpha <= 0) return;
+    ag.globalAlpha = alpha;
+    ag.drawImage(atlas[Math.round(v * (LEVELS - 1))], ((gx + gy * 3) % letters.length) * 16, 0, 16, 22, x * 2, y * 2, 16, 22);
+  });
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
+  const s = Math.min(w / (W * .9), h / (H * 1.1)), x = (w - W * s) / 2, y = (h - H * s) / 2 + 20;
+  g.drawImage(art, x, y, W * s, H * s);
+  g.fillStyle = `rgba(255,255,255,${.85 * ease(t / 1.2)})`;
+  g.font = '300 22px system-ui, sans-serif'; g.textAlign = 'center';
+  g.fillText(TITLE, w / 2, Math.max(y + 30, 90));
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script></body></html>
